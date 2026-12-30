@@ -68,15 +68,17 @@ function authMiddleware(req, res, next) {
 // Helpers: Title / Album Cleanup & GitHub Recursive Audio Scan
 // ------------------------------------------------------------------
 let trackCache = { data: null, timestamp: 0 };
-const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const CACHE_TTL_MS = 5 * 60 * 1000;
 
 function cleanAlbumName(rawFolder) {
   if (!rawFolder || rawFolder === '.' || rawFolder === '/') return 'Album Songs';
-  return rawFolder
-    .replace(/[-_ ]*(128|192|256|320)\s*kbps/gi, '')
-    .replace(/[-_ ]*flac/gi, '')
-    .replace(/[-_]+/g, ' ')
-    .trim() || 'Album Songs';
+  return (
+    rawFolder
+      .replace(/[-_ ]*(128|192|256|320)\s*kbps/gi, '')
+      .replace(/[-_ ]*flac/gi, '')
+      .replace(/[-_]+/g, ' ')
+      .trim() || 'Album Songs'
+  );
 }
 
 function cleanTrackTitle(fileName) {
@@ -154,7 +156,6 @@ app.get('/api/tracks', async (req, res) => {
   }
 });
 
-// Register
 app.post('/api/auth/register', async (req, res) => {
   try {
     const { name, email, password } = req.body;
@@ -193,7 +194,6 @@ app.post('/api/auth/register', async (req, res) => {
   }
 });
 
-// Login
 app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -223,7 +223,6 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-// Delete Account
 app.delete('/api/auth/account', authMiddleware, async (req, res) => {
   try {
     await User.findByIdAndDelete(req.userId);
@@ -234,7 +233,6 @@ app.delete('/api/auth/account', authMiddleware, async (req, res) => {
   }
 });
 
-// Sync GET: Fetch favorites & playlists from MongoDB
 app.get('/api/user/library', authMiddleware, async (req, res) => {
   try {
     const user = await User.findById(req.userId).select('favorites playlists');
@@ -249,7 +247,6 @@ app.get('/api/user/library', authMiddleware, async (req, res) => {
   }
 });
 
-// Sync PUT: Save favorites & playlists to MongoDB
 app.put('/api/user/library', authMiddleware, async (req, res) => {
   try {
     const { favorites, playlists } = req.body;
