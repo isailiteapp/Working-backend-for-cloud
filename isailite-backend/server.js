@@ -93,7 +93,6 @@ app.get("/api/tracks", async (req, res) => {
         const parts = item.path.split("/");
         const fileName = parts.pop();
 
-        // Clean folder name: remove bitrate suffixes like -128kbps, -320kbps, etc.
         let folderName = "Album Songs";
         if (parts.length > 0) {
           folderName = parts
@@ -192,6 +191,27 @@ app.post("/api/auth/login", async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ message: "Server error during login.", error: err.message });
+  }
+});
+
+// Delete Account Permanently (MongoDB)
+app.delete("/api/auth/account", async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
+    if (!token) {
+      return res.status(401).json({ message: "Missing authorization token." });
+    }
+
+    const decoded = jwt.verify(token, JWT_SECRET);
+    const deleted = await User.findByIdAndDelete(decoded.userId);
+    if (!deleted) {
+      return res.status(404).json({ message: "Account not found." });
+    }
+
+    res.json({ message: "Account permanently deleted." });
+  } catch (err) {
+    res.status(401).json({ message: "Invalid or expired token.", error: err.message });
   }
 });
 
