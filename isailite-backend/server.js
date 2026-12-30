@@ -107,6 +107,7 @@ app.get("/api/tracks", async (req, res) => {
 
         const cleanTitle = fileName
           .replace(/\.(mp3|m4a|wav)$/i, "")
+          .replace(/[-_\s]*(masstamilan|mass\s*tamilan|masstamila|masstami|massta|starmusiq|isaimini|kuttyweb|tamiltunes|songs\.pk|pagalworld)\b.*$/gi, "")
           .replace(/[-_\s]*(128|192|256|320)\s*kbps?/gi, "")
           .replace(/[-_]+/g, " ")
           .replace(/\s+/g, " ")
@@ -194,7 +195,6 @@ app.post("/api/auth/login", async (req, res) => {
   }
 });
 
-// Delete Account Permanently (MongoDB)
 app.delete("/api/auth/account", async (req, res) => {
   try {
     const authHeader = req.headers.authorization || "";
