@@ -92,14 +92,25 @@ app.get("/api/tracks", async (req, res) => {
       .map((item, index) => {
         const parts = item.path.split("/");
         const fileName = parts.pop();
-        const folderName =
-          parts.length > 0
-            ? parts.join(" / ").replace(/[-_]+/g, " ")
-            : "GitHub Library";
+
+        // Clean folder name: remove bitrate suffixes like -128kbps, -320kbps, etc.
+        let folderName = "Album Songs";
+        if (parts.length > 0) {
+          folderName = parts
+            .join(" / ")
+            .replace(/[-_\s]*(128|192|256|320)\s*kbps?/gi, "")
+            .replace(/[-_\s]*flac/gi, "")
+            .replace(/[-_]+/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (!folderName) folderName = "Album Songs";
+        }
 
         const cleanTitle = fileName
           .replace(/\.(mp3|m4a|wav)$/i, "")
+          .replace(/[-_\s]*(128|192|256|320)\s*kbps?/gi, "")
           .replace(/[-_]+/g, " ")
+          .replace(/\s+/g, " ")
           .trim();
 
         const encodedPath = item.path
