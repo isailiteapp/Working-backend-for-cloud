@@ -1,223 +1,270 @@
-require("dotenv").config();
-const dns = require("node:dns");
-dns.setServers(["8.8.8.8", "1.1.1.1"]);
-
-const express = require("express");
-const mongoose = require("mongoose");
-const cors = require("cors");
-const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
+require('dotenv').config();
+const express = require('express');
+const mongoose = require('mongoose');
+const cors = require('cors');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 
-// Config
 const PORT = process.env.PORT || 5000;
-const MONGO_URI = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/isailite";
-const JWT_SECRET = process.env.JWT_SECRET || "isailite_super_secret_key_2026";
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
+const MONGO_URI = process.env.MONGO_URI;
+const JWT_SECRET = process.env.JWT_SECRET || 'isailite_change_me_secret';
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
+const GITHUB_OWNER = 'isailiteapp';
+const GITHUB_REPO = 'isailite-audio';
+const GITHUB_BRANCH = 'main';
 
-// GitHub Audio Repo Config
-const GITHUB_OWNER = "isailiteapp";
-const GITHUB_REPO = "isailite-audio";
-const GITHUB_BRANCH = "main";
-
-// Simple in-memory cache so we don't hit GitHub API rate limits
-let cachedTracks = [];
-let lastFetched = 0;
-const CACHE_MS = 5 * 60 * 1000; // 5 minutes
-
-// Connect to MongoDB (Users / Auth Only)
+// ------------------------------------------------------------------
+// MongoDB Connection & Schema
+// ------------------------------------------------------------------
 mongoose
   .connect(MONGO_URI)
-  .then(() => console.log("MongoDB connected (Auth only)"))
-  .catch((err) => console.error("MongoDB connection error:", err.message));
+  .then(() => console.log('MongoDB connected'))
+  .catch((err) => console.error('MongoDB connection error:', err));
 
-// --------------------
-// User Model (MongoDB)
-// --------------------
+const playlistSchema = new mongoose.Schema(
+  {
+    id: { type: String, required: true },
+    name: { type: String, required: true },
+    trackIds: { type: [String], default: [] },
+  },
+  { _id: false }
+);
+
 const userSchema = new mongoose.Schema(
   {
-    name: { type: String, required: true, trim: true },
+    name: { type: String, default: '' },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
     passwordHash: { type: String, required: true },
+    favorites: { type: [String], default: [] },
+    playlists: { type: [playlistSchema], default: [] },
   },
   { timestamps: true }
 );
-const User = mongoose.models.User || mongoose.model("User", userSchema);
 
-// --------------------
-// Health Check
-// --------------------
-app.get("/", (req, res) => {
-  res.json({ status: "IsaiLite backend running (MongoDB Auth + GitHub Audio)" });
+const User = mongoose.model('User', userSchema);
+
+// ------------------------------------------------------------------
+// Auth Middleware
+// ------------------------------------------------------------------
+function authMiddleware(req, res, next) {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : null;
+  if (!token) return res.status(401).json({ error: 'Missing auth token' });
+
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET);
+    req.userId = decoded.userId;
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid or expired token' });
+  }
+}
+
+// ------------------------------------------------------------------
+// Helpers: Title / Album Cleanup & GitHub Recursive Audio Scan
+// ------------------------------------------------------------------
+let trackCache = { data: null, timestamp: 0 };
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+function cleanAlbumName(rawFolder) {
+  if (!rawFolder || rawFolder === '.' || rawFolder === '/') return 'Album Songs';
+  return rawFolder
+    .replace(/[-_ ]*(128|192|256|320)\s*kbps/gi, '')
+    .replace(/[-_ ]*flac/gi, '')
+    .replace(/[-_]+/g, ' ')
+    .trim() || 'Album Songs';
+}
+
+function cleanTrackTitle(fileName) {
+  return fileName
+    .replace(/\.(mp3|m4a|wav)$/i, '')
+    .replace(/[-_ ]*(MassTamilan(\.\w+)?|Starmusiq(\.\w+)?|Isaimini(\.\w+)?|Kuttyweb(\.\w+)?|Tamilanda(\.\w+)?)/gi, '')
+    .replace(/[-_ ]*(128|192|256|320)\s*kbps/gi, '')
+    .replace(/[-_ ]*flac/gi, '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+async function fetchRepoTracks() {
+  const now = Date.now();
+  if (trackCache.data && now - trackCache.timestamp < CACHE_TTL_MS) {
+    return trackCache.data;
+  }
+
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'IsaiLite-Backend',
+  };
+  if (GITHUB_TOKEN) headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
+
+  const treeUrl = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/trees/${GITHUB_BRANCH}?recursive=1`;
+  const resp = await fetch(treeUrl, { headers });
+  if (!resp.ok) {
+    const text = await resp.text();
+    throw new Error(`GitHub API ${resp.status}: ${text}`);
+  }
+
+  const json = await resp.json();
+  const audioRegex = /\.(mp3|m4a|wav)$/i;
+  const tracks = [];
+
+  for (const item of json.tree || []) {
+    if (item.type !== 'blob' || !audioRegex.test(item.path)) continue;
+
+    const parts = item.path.split('/');
+    const fileName = parts[parts.length - 1];
+    const folder = parts.length > 1 ? parts[parts.length - 2] : '';
+
+    const encodedPath = parts.map(encodeURIComponent).join('/');
+    const audioUrl = `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@${GITHUB_BRANCH}/${encodedPath}`;
+
+    tracks.push({
+      id: item.path,
+      title: cleanTrackTitle(fileName),
+      album: cleanAlbumName(folder),
+      artist: 'Tamil Hits',
+      url: audioUrl,
+      path: item.path,
+    });
+  }
+
+  trackCache = { data: tracks, timestamp: now };
+  return tracks;
+}
+
+// ------------------------------------------------------------------
+// Routes
+// ------------------------------------------------------------------
+app.get('/api/health', (req, res) => {
+  res.status(200).json({ ok: true, time: new Date().toISOString() });
 });
 
-// --------------------
-// Track Route (Recursive GitHub Scan via jsDelivr)
-// --------------------
-app.get("/api/tracks", async (req, res) => {
+app.get('/api/tracks', async (req, res) => {
   try {
-    const now = Date.now();
-    const forceRefresh = req.query.refresh === "true";
-
-    if (!forceRefresh && cachedTracks.length > 0 && now - lastFetched < CACHE_MS) {
-      return res.json(cachedTracks);
-    }
-
-    const url = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/git/trees/${GITHUB_BRANCH}?recursive=1`;
-    const headers = { "User-Agent": "IsaiLite-Backend" };
-    if (GITHUB_TOKEN) {
-      headers.Authorization = `Bearer ${GITHUB_TOKEN}`;
-    }
-
-    const response = await fetch(url, { headers });
-
-    if (!response.ok) {
-      if (cachedTracks.length > 0) return res.json(cachedTracks);
-      const errText = await response.text();
-      return res.status(response.status).json({
-        message: "Failed to load songs from GitHub.",
-        status: response.status,
-        details: errText,
-      });
-    }
-
-    const data = await response.json();
-    const tree = data.tree || [];
-
-    const tracks = tree
-      .filter((item) => item.type === "blob" && /\.(mp3|m4a|wav)$/i.test(item.path))
-      .map((item, index) => {
-        const parts = item.path.split("/");
-        const fileName = parts.pop();
-
-        let folderName = "Album Songs";
-        if (parts.length > 0) {
-          folderName = parts
-            .join(" / ")
-            .replace(/[-_\s]*(128|192|256|320)\s*kbps?/gi, "")
-            .replace(/[-_\s]*flac/gi, "")
-            .replace(/[-_]+/g, " ")
-            .replace(/\s+/g, " ")
-            .trim();
-          if (!folderName) folderName = "Album Songs";
-        }
-
-        const cleanTitle = fileName
-          .replace(/\.(mp3|m4a|wav)$/i, "")
-          .replace(/[-_\s]*(masstamilan|mass\s*tamilan|masstamila|masstami|massta|starmusiq|isaimini|kuttyweb|tamiltunes|songs\.pk|pagalworld)\b.*$/gi, "")
-          .replace(/[-_\s]*(128|192|256|320)\s*kbps?/gi, "")
-          .replace(/[-_]+/g, " ")
-          .replace(/\s+/g, " ")
-          .trim();
-
-        const encodedPath = item.path
-          .split("/")
-          .map(encodeURIComponent)
-          .join("/");
-
-        return {
-          _id: item.sha || String(index),
-          title: cleanTitle,
-          artist: "IsaiLite",
-          album: folderName,
-          durationLabel: "MP3",
-          accentStart: "#FF3B66",
-          accentEnd: "#5D2A6B",
-          audioUrl: `https://cdn.jsdelivr.net/gh/${GITHUB_OWNER}/${GITHUB_REPO}@${GITHUB_BRANCH}/${encodedPath}`,
-        };
-      });
-
-    cachedTracks = tracks;
-    lastFetched = now;
-    res.json(tracks);
+    const tracks = await fetchRepoTracks();
+    res.json({ tracks });
   } catch (err) {
-    if (cachedTracks.length > 0) return res.json(cachedTracks);
-    res.status(500).json({ message: "Error reading GitHub songs", error: err.message });
+    console.error('Error fetching tracks:', err.message);
+    res.status(500).json({ error: 'Failed to load tracks' });
   }
 });
 
-// --------------------
-// Auth Routes (MongoDB)
-// --------------------
-app.post("/api/auth/register", async (req, res) => {
+// Register
+app.post('/api/auth/register', async (req, res) => {
   try {
     const { name, email, password } = req.body;
-    if (!name || !email || !password) {
-      return res.status(400).json({ message: "Name, email, and password are required." });
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
     }
-
-    const existingUser = await User.findOne({ email: email.toLowerCase() });
-    if (existingUser) {
-      return res.status(409).json({ message: "Email is already registered." });
+    const normalizedEmail = email.toLowerCase().trim();
+    const existing = await User.findOne({ email: normalizedEmail });
+    if (existing) {
+      return res.status(409).json({ error: 'Account already exists' });
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
-    const user = await User.create({ name, email, passwordHash });
-    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: "30d" });
+    const user = await User.create({
+      name: (name || normalizedEmail.split('@')[0]).trim(),
+      email: normalizedEmail,
+      passwordHash,
+      favorites: [],
+      playlists: [],
+    });
 
+    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '90d' });
     res.status(201).json({
       token,
-      user: { id: user._id, name: user.name, email: user.email },
+      user: {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        favorites: user.favorites,
+        playlists: user.playlists,
+      },
     });
   } catch (err) {
-    res.status(500).json({ message: "Server error during registration.", error: err.message });
+    console.error('Register error:', err);
+    res.status(500).json({ error: 'Registration failed' });
   }
 });
 
-app.post("/api/auth/login", async (req, res) => {
+// Login
+app.post('/api/auth/login', async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) {
-      return res.status(400).json({ message: "Email and password are required." });
+      return res.status(400).json({ error: 'Email and password are required' });
     }
+    const user = await User.findOne({ email: email.toLowerCase().trim() });
+    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
 
-    const user = await User.findOne({ email: email.toLowerCase() });
-    if (!user) {
-      return res.status(401).json({ message: "Invalid email or password." });
-    }
+    const match = await bcrypt.compare(password, user.passwordHash);
+    if (!match) return res.status(401).json({ error: 'Invalid credentials' });
 
-    const isMatch = await bcrypt.compare(password, user.passwordHash);
-    if (!isMatch) {
-      return res.status(401).json({ message: "Invalid email or password." });
-    }
-
-    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: "30d" });
-
+    const token = jwt.sign({ userId: user._id }, JWT_SECRET, { expiresIn: '90d' });
     res.json({
       token,
-      user: { id: user._id, name: user.name, email: user.email },
+      user: {
+        id: user._id,
+        name: user.name,
+        email: user.email,
+        favorites: user.favorites || [],
+        playlists: user.playlists || [],
+      },
     });
   } catch (err) {
-    res.status(500).json({ message: "Server error during login.", error: err.message });
+    console.error('Login error:', err);
+    res.status(500).json({ error: 'Login failed' });
   }
 });
 
-app.delete("/api/auth/account", async (req, res) => {
+// Delete Account
+app.delete('/api/auth/account', authMiddleware, async (req, res) => {
   try {
-    const authHeader = req.headers.authorization || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
-    if (!token) {
-      return res.status(401).json({ message: "Missing authorization token." });
-    }
-
-    const decoded = jwt.verify(token, JWT_SECRET);
-    const deleted = await User.findByIdAndDelete(decoded.userId);
-    if (!deleted) {
-      return res.status(404).json({ message: "Account not found." });
-    }
-
-    res.json({ message: "Account permanently deleted." });
+    await User.findByIdAndDelete(req.userId);
+    res.json({ ok: true });
   } catch (err) {
-    res.status(401).json({ message: "Invalid or expired token.", error: err.message });
+    console.error('Delete account error:', err);
+    res.status(500).json({ error: 'Failed to delete account' });
   }
 });
 
-// --------------------
-// Start Server
-// --------------------
-app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on http://0.0.0.0:${PORT}`);
+// Sync GET: Fetch favorites & playlists from MongoDB
+app.get('/api/user/library', authMiddleware, async (req, res) => {
+  try {
+    const user = await User.findById(req.userId).select('favorites playlists');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    res.json({
+      favorites: user.favorites || [],
+      playlists: user.playlists || [],
+    });
+  } catch (err) {
+    console.error('Get library error:', err);
+    res.status(500).json({ error: 'Failed to fetch library' });
+  }
+});
+
+// Sync PUT: Save favorites & playlists to MongoDB
+app.put('/api/user/library', authMiddleware, async (req, res) => {
+  try {
+    const { favorites, playlists } = req.body;
+    const update = {};
+    if (Array.isArray(favorites)) update.favorites = favorites;
+    if (Array.isArray(playlists)) update.playlists = playlists;
+
+    await User.findByIdAndUpdate(req.userId, update, { new: true });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Put library error:', err);
+    res.status(500).json({ error: 'Failed to sync library' });
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`IsaiLite backend running on port ${PORT}`);
 });
